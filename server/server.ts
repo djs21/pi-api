@@ -535,7 +535,7 @@ export function createServer(options: { port?: number } = {}) {
                 event: "task_completed",
                 sessionId: msg.sessionId,
                 taskId: msg.taskId || "",
-                summary: summaryText,
+                summary: fullOutput,
               }),
               chatId: webhookConfig?.notifyChatId,
             });

@@ -2,6 +2,9 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from "f
 import { homedir } from "os";
 import { join, dirname } from "path";
 
+// Log status notifier sekali saja (module-level flag), jangan spam tiap resolve.
+let notifierStatusLogged = false;
+
 export interface TelegramNotifierConfig {
   botToken?: string;
   defaultChatId?: string;
@@ -230,6 +233,13 @@ export function resolveTelegramConfig(options?: {
       : persisted?.enabled !== undefined
       ? persisted.enabled
       : Boolean(botToken && defaultChatId);
+
+  if (!notifierStatusLogged) {
+    notifierStatusLogged = true;
+    console.log(
+      `[pi-api] notifier: ${enabled ? "ON" : "OFF"} (token=${Boolean(botToken)}, chat=${Boolean(defaultChatId)})`
+    );
+  }
 
   return {
     botToken,

@@ -25,7 +25,7 @@ export function formatTelegramNotification(opts: TelegramTaskNotificationOptions
     const title = `🚀 <b>Pi Agent: Task Selesai</b>`;
     const taskInfo = `<b>Task ID:</b> <code>${escapeHtml(opts.taskId || "default")}</code>\n<b>Session:</b> <code>${escapeHtml(opts.sessionId)}</code>`;
     const summary = opts.summary
-      ? `\n\n<b>Ringkasan:</b>\n${escapeHtml(opts.summary)}`
+      ? `\n\n<b>Output:</b>\n${escapeHtml(opts.summary)}`
       : "";
     return `${title}\n\n${taskInfo}${summary}`;
   }
@@ -53,8 +53,44 @@ function escapeHtml(text: string): string {
 }
 
 /**
+ * Pecah teks jadi chunk aman untuk Telegram (batas API 4096 char/pesan).
+ * Prioritas potong: batas newline terdekat; kalau tidak ada, mundur sebelum
+ * entity HTML (mis. &amp;) yang nyangkut di batas potong agar entity
+ * tidak terbelah dua pesan.
+ */
+export function splitTelegramText(text: string, maxLen = 3900): string[] {
+  if (text.length <= maxLen) return [text];
+  const chunks: string[] = [];
+  let remaining = text;
+  while (remaining.length > maxLen) {
+    const window = remaining.slice(0, maxLen);
+    let cut = maxLen;
+    const nl = window.lastIndexOf("\n");
+    if (nl > 0) {
+      cut = nl + 1; // sertakan newline di akhir chunk ini
+    } else {
+      // Tanpa newline: cek ekor window, jangan membelah entity &...;
+      const tail = window.slice(-8);
+      const ampIdx = tail.lastIndexOf("&");
+      if (ampIdx !== -1) {
+        cut = maxLen - (tail.length - ampIdx);
+      }
+    }
+    if (cut <= 0) cut = maxLen; // pengaman anti infinite-loop
+    chunks.push(remaining.slice(0, cut));
+    remaining = remaining.slice(cut);
+  }
+  if (remaining.length > 0) chunks.push(remaining);
+  return chunks;
+}
+
+/**
  * Mengirim pesan langsung ke Telegram Bot API (sendMessage).
  * Bersifat non-blocking dan graceful jika koneksi offline.
+ * Teks >4096 char dipecah jadi beberapa pesan, dikirim berurutan;
+ * chunk pertama memakai parse_mode (boleh ber-tag HTML), chunk lanjutan
+ * dikirim plain text (tanpa parse_mode) supaya tag HTML tidak terbelah,
+ * dengan penanda urutan [n/total].
  */
 export async function sendTelegramNotification(
   options: TelegramNotifyOptions,
@@ -74,35 +110,53 @@ export async function sendTelegramNotification(
   }
 
   const url = `https://api.telegram.org/bot${token}/sendMessage`;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10_000);
+  const chunks = splitTelegramText(options.text);
+  const total = chunks.length;
 
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+  for (let i = 0; i < total; i++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10_000);
+
+    try {
+      const body: Record<string, unknown> = {
         chat_id: targetChatId,
-        text: options.text,
-        parse_mode: options.parseMode || "HTML",
         disable_notification: options.disableNotification || false,
-      }),
-      signal: controller.signal,
-    });
+      };
+      if (i === 0) {
+        body.text = chunks[0];
+        body.parse_mode = options.parseMode || "HTML";
+      } else {
+        body.text = `[${i + 1}/${total}] ${chunks[i]}`;
+      }
 
-    clearTimeout(timeoutId);
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
 
-    if (res.ok) {
-      console.log(`[pi-api] 📱 Telegram message sent to chat ${targetChatId}`);
-      return true;
-    } else {
-      const errText = await res.text().catch(() => "Unknown error");
-      console.warn(`[pi-api] ❌ Failed to send Telegram message (Status ${res.status}): ${errText}`);
+      clearTimeout(timeoutId);
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "Unknown error");
+        console.warn(
+          `[pi-api] ❌ Failed to send Telegram message chunk ${i + 1}/${total} (Status ${res.status}): ${errText}`
+        );
+        return false; // hentikan sisa chunk
+      }
+      console.log(
+        `[pi-api] 📱 Telegram message chunk ${i + 1}/${total} sent to chat ${targetChatId}`
+      );
+    } catch (err: any) {
+      clearTimeout(timeoutId);
+      console.warn(
+        `[pi-api] ❌ Telegram notification request error (chunk ${i + 1}/${total}):`,
+        err?.message || err
+      );
       return false;
     }
-  } catch (err: any) {
-    clearTimeout(timeoutId);
-    console.warn(`[pi-api] ❌ Telegram notification request error:`, err?.message || err);
-    return false;
   }
+
+  return true;
 }
